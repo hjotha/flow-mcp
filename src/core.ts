@@ -121,7 +121,10 @@ const captionFields = {
 };
 
 export const shapes = {
-  status: { detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel.") },
+  status: {
+    detailed: z.boolean().default(true).describe("Read plan and credits from the Flow account panel."),
+    open_browser: z.boolean().optional().describe("Open Flow without reading the account panel when detailed is false."),
+  },
   generate: {
     project: z.string().min(1).describe("Folder name for the downloaded clips, e.g. 'HotelPromo'."),
     scenes: z.array(sceneSchema).min(1).max(100),
@@ -512,9 +515,9 @@ export class LocalCore implements Core {
     return runGeneration(job);
   }));
 
-  async status({ detailed }: Args<"status">) {
-    const flow = detailed && !this.queue.busy
-      ? await withFlowChrome(() => getFlowState(true))
+  async status({ detailed, open_browser }: Args<"status">) {
+    const flow = (detailed || open_browser) && !this.queue.busy
+      ? await withFlowChrome(() => getFlowState(detailed))
       : await getFlowState(false, false);
     return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
   }
