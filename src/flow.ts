@@ -2,7 +2,7 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, 
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
+import { HOME_DIR, currentFlowUrl, getFlowPage, inEnglish } from "./chrome.js";
 import type { Job } from "./queue.js";
 import { extractZip } from "./platform.js";
 
@@ -23,16 +23,16 @@ const FAILURE_TEXT = /failed|couldn.t|unable/i;
 const pause = (page: Page, ms: number) => page.waitForTimeout(ms);
 
 // `detailed` opens the account panel to read the balance, so it must not run while a generation is driving the page.
-export async function getFlowState(detailed = false): Promise<FlowState> {
-  const page = await getFlowPage();
-  const url = page.url();
+export async function getFlowState(detailed = false, openBrowser = true): Promise<FlowState> {
+  const page = openBrowser ? await getFlowPage() : undefined;
+  const url = page?.url() ?? currentFlowUrl();
   // Signed-out visitors are bounced to the marketing page or Google's sign-in.
   const signedIn = !/\/about|accounts\.google\.com/.test(url);
   const inProject = /\/project\//.test(url);
   const state: FlowState = { url, signedIn, inProject };
   if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";
   else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
-  else if (detailed) {
+  else if (detailed && page) {
     state.plan = await page.getByRole("button", { name: "Account details" }).innerText().then((t) => t.trim().split("\n")[0], () => undefined);
     state.credits_remaining = await readCredits(page).catch(() => undefined);
     state.composer = await settingsTrigger(page).innerText().then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);

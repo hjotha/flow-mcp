@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,56 @@ const CHROME_PATHS = [
 ].filter((p): p is string => Boolean(p));
 
 let browser: Browser | null = null;
+let ownedChrome: ChildProcess | undefined;
+let opening: Promise<Browser> | undefined;
+let closing: Promise<void> | undefined;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+let active = 0;
+const IDLE_MS = 10 * 60_000;
+let lastFlowUrl = FLOW_URL;
+
+export function currentFlowUrl(): string {
+  return browser?.contexts()[0]?.pages().find((page) => FLOW_HOSTS.test(page.url()))?.url() ?? lastFlowUrl;
+}
+
+async function closeIdleChrome(): Promise<void> {
+  const child = ownedChrome;
+  if (!child) return;
+  lastFlowUrl = currentFlowUrl();
+  const exited = child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : once(child, "exit", { signal: AbortSignal.timeout(10_000) }).then(() => undefined, () => undefined);
+  const connection = browser?.isConnected() ? browser : await chromium.connectOverCDP(CDP_URL, { timeout: 5000 });
+  const session = await connection.newBrowserCDPSession();
+  // Browser.close asks Chrome itself to flush the persistent profile and shut down.
+  await session.send("Browser.close").catch((error: unknown) => {
+    if (connection.isConnected()) throw error;
+  });
+  await connection.close();
+  if (browser === connection) browser = null;
+  await exited;
+}
+
+export async function withFlowChrome<T>(operation: () => Promise<T>): Promise<T> {
+  clearTimeout(idleTimer);
+  active++;
+  try {
+    await closing;
+    return await operation();
+  } finally {
+    if (--active === 0 && ownedChrome) scheduleIdleClose();
+  }
+}
+
+function scheduleIdleClose(): void {
+  idleTimer = setTimeout(() => {
+    closing = closeIdleChrome().catch((error: unknown) => {
+      console.error("Could not close the idle Flow Chrome:", error);
+      if (active === 0 && ownedChrome) scheduleIdleClose();
+    }).finally(() => { closing = undefined; });
+  }, IDLE_MS);
+  idleTimer.unref();
+}
 
 async function cdpUp(): Promise<boolean> {
   try {
@@ -59,12 +110,17 @@ async function launchChrome(): Promise<void> {
       `--remote-debugging-port=${CDP_PORT}`,
       "--no-first-run",
       "--no-default-browser-check",
-      inEnglish(FLOW_URL),
+      inEnglish(lastFlowUrl),
     ],
     { detached: true, stdio: "ignore" },
   );
+  ownedChrome = child;
+  let launchError: Error | undefined;
+  child.once("error", (error) => { launchError = error; });
+  child.once("exit", () => { if (ownedChrome === child) ownedChrome = undefined; });
   child.unref();
   for (let i = 0; i < 40; i++) {
+    if (launchError) throw launchError;
     if (await cdpUp()) return;
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -73,9 +129,11 @@ async function launchChrome(): Promise<void> {
 
 export async function getBrowser(): Promise<Browser> {
   if (browser?.isConnected()) return browser;
-  if (!(await cdpUp())) await launchChrome();
-  browser = await chromium.connectOverCDP(CDP_URL);
-  return browser;
+  opening ??= (async () => {
+    if (!(await cdpUp())) await launchChrome();
+    return browser = await chromium.connectOverCDP(CDP_URL);
+  })().finally(() => { opening = undefined; });
+  return opening;
 }
 
 export async function getFlowPage(): Promise<Page> {
@@ -88,7 +146,7 @@ export async function getFlowPage(): Promise<Page> {
     return existing;
   }
   const page = await context.newPage();
-  await page.goto(inEnglish(FLOW_URL), { waitUntil: "domcontentloaded" });
+  await page.goto(inEnglish(lastFlowUrl), { waitUntil: "domcontentloaded" });
   await ensureEnglish(page);
   return page;
 }
